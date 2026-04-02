@@ -64,6 +64,7 @@ _payment_method_id: dict[str, int] = {}
 
 
 def _int_env(name: str, default: int) -> int:
+    """Return integer from ``os.environ[name]``, or ``default`` if unset/blank."""
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
         return default
@@ -79,12 +80,14 @@ _shutdown = False
 
 
 def _handle_signal(signum, frame) -> None:
+    """Mark graceful shutdown so the poll loop exits after draining current work."""
     global _shutdown
     logger.info("Signal %s received, draining...", signum)
     _shutdown = True
 
 
 def _parse_ts(raw: str) -> Optional[datetime]:
+    """Parse event timestamp from CSV-style or ISO string; return UTC-aware ``datetime`` or None."""
     if not raw or not raw.strip():
         return None
     s = raw.strip()
@@ -102,6 +105,7 @@ def _parse_ts(raw: str) -> Optional[datetime]:
 
 
 def _dec(raw: str) -> Optional[Decimal]:
+    """Parse a decimal field; empty/invalid input becomes ``None``."""
     if raw is None or str(raw).strip() == "":
         return None
     try:
@@ -111,6 +115,7 @@ def _dec(raw: str) -> Optional[Decimal]:
 
 
 def _int_opt(raw: str) -> int:
+    """Parse integer-like field (e.g. passenger_count); blank or bad values become ``0``."""
     if raw is None or str(raw).strip() == "":
         return 0
     try:
@@ -122,6 +127,7 @@ def _int_opt(raw: str) -> int:
 def _touch_dim_int(
     cur: Any, table: str, col: str, val: int, seen: set[int]
 ) -> None:
+    """Insert dimension row if missing (ON CONFLICT DO NOTHING); skip when ``val`` is in ``seen``."""
     if val in seen:
         return
     cur.execute(
@@ -132,6 +138,7 @@ def _touch_dim_int(
 
 
 def _ensure_event_type_id(cur: Any, event_type: str) -> int:
+    """Resolve ``dim_event_type.event_type_id``, using process-local cache after first lookup."""
     cached = _event_type_id.get(event_type)
     if cached is not None:
         return cached
@@ -154,6 +161,7 @@ def _ensure_event_type_id(cur: Any, event_type: str) -> int:
 
 
 def _ensure_payment_method_id(cur: Any, payment_method: str) -> int:
+    """Resolve ``dim_payment_method.payment_method_id`` with local cache (same pattern as event type)."""
     cached = _payment_method_id.get(payment_method)
     if cached is not None:
         return cached
@@ -176,7 +184,10 @@ def _ensure_payment_method_id(cur: Any, payment_method: str) -> int:
 
 
 def _warm_dimension_caches(conn) -> None:
-    """Load existing dimension keys into process-local caches (big throughput win)."""
+    """Preload dimension PKs into process-local sets/dicts (unless CONSUMER_WARM_DIM_CACHE is off).
+
+    Sau TRUNCATE dim hoặc bulk load, nên restart consumer để cache khớp DB.
+    """
     if os.environ.get("CONSUMER_WARM_DIM_CACHE", "true").lower() not in (
         "1",
         "true",
@@ -204,6 +215,7 @@ def _warm_dimension_caches(conn) -> None:
 
 
 def upsert_event(conn, row: dict[str, Any]) -> None:
+    """Validate JSON row, ensure dims, then INSERT ... ON CONFLICT UPDATE ``fact_event``."""
     raw_eid = str(row.get("event_id", "")).strip()
     if not raw_eid:
         raise ValueError("missing event_id")
@@ -299,12 +311,14 @@ def upsert_event(conn, row: dict[str, Any]) -> None:
 
 
 def _is_deadlock(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a Postgres deadlock (40P01)."""
     return isinstance(exc, psycopg2.Error) and getattr(
         exc, "pgcode", None
     ) == errorcodes.DEADLOCK_DETECTED
 
 
 def _upsert_with_retry(conn, row: dict[str, Any]) -> None:
+    """Call ``upsert_event``; on deadlock, rollback, backoff, and retry up to ``DEADLOCK_RETRIES``."""
     last: Optional[psycopg2.Error] = None
     for attempt in range(DEADLOCK_RETRIES):
         try:
@@ -322,6 +336,7 @@ def _upsert_with_retry(conn, row: dict[str, Any]) -> None:
 
 
 def _kafka_consumer_kwargs() -> dict[str, Any]:
+    """Build extra ``KafkaConsumer`` kwargs: fetch tuning and optional sticky partition assignor."""
     cfg: dict[str, Any] = {
         "fetch_min_bytes": _int_env("CONSUMER_FETCH_MIN_BYTES", 65536),
         "fetch_max_wait_ms": _int_env("CONSUMER_FETCH_MAX_WAIT_MS", 500),
@@ -339,6 +354,10 @@ def _kafka_consumer_kwargs() -> dict[str, Any]:
 
 
 def run_consumer(worker_id: int) -> int:
+    """Single worker loop: poll Kafka, upsert Postgres, commit offsets (batched or per-message).
+
+    Exit 0 nếu không lỗi xử lý bản ghi; 1 nếu consumer DB lỗi hoặc có message lỗi (errors > 0).
+    """
     global _shutdown
     _shutdown = False
 
@@ -439,10 +458,12 @@ def run_consumer(worker_id: int) -> int:
 
 
 def _child_entry(worker_id: int) -> None:
+    """Multiprocessing entry: run ``run_consumer`` and exit with its return code."""
     sys.exit(run_consumer(worker_id))
 
 
 def main() -> int:
+    """Start one consumer process or ``WORKERS`` spawn children; propagate non-zero exit if any fail."""
     n = max(1, WORKERS)
     if n == 1:
         return run_consumer(0)

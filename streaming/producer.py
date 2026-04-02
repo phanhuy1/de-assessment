@@ -39,6 +39,7 @@ CSV_PATH = Path(
 
 
 def _int_env(name: str, default: int) -> int:
+    """Return integer from ``os.environ[name]``, or ``default`` if unset/blank."""
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
         return default
@@ -54,6 +55,7 @@ def _parse_acks(raw: str) -> int | str:
 
 
 def _producer_kwargs() -> dict:
+    """Build ``KafkaProducer`` keyword args from env (batch, linger, acks, compression, idempotence)."""
     batch_size = _int_env("PRODUCER_BATCH_SIZE", 262144)
     linger_ms = _int_env("PRODUCER_LINGER_MS", 5)
     buffer_mem = _int_env("PRODUCER_BUFFER_MEMORY", 33554432)
@@ -94,6 +96,7 @@ COLUMNS = [
 
 
 def main() -> int:
+    """Read CSV rows, publish JSON to Kafka. Exit 0 on success, 1 on error, 130 on Ctrl+C."""
     if not CSV_PATH.is_file():
         logger.error("CSV not found: %s", CSV_PATH)
         return 1

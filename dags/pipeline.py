@@ -1,7 +1,11 @@
 """
 Daily batch pipeline: load CSV into staging, then transform into the analytics schema.
+
 CSV must match staging column order (UUID event_id, destination_id, rate_type, etc.).
 Idempotent: staging is truncated per run; facts upsert on event_id (UUID) via stored procedure.
+
+Environment (Airflow container):
+  PIPELINE_CSV_PATH, PIPELINE_SCHEMA_SQL_PATH, ASSESSMENT_PG_DSN — see docker-compose mounts.
 """
 
 from __future__ import annotations
@@ -32,6 +36,17 @@ PG_DSN = os.environ.get(
 
 
 def truncate_and_load_staging(**context) -> None:
+    """Airflow task: empty staging, then bulk-load the assessment CSV via PostgreSQL COPY.
+
+    Luồng: TRUNCATE bảng tạm → COPY CSV (có header) vào ``staging_raw_events``.
+    Chạy trong container Airflow; đường dẫn CSV lấy từ ``PIPELINE_CSV_PATH``.
+
+    Args:
+        **context: Airflow context dict (unused; kept for PythonOperator signature).
+
+    Raises:
+        FileNotFoundError: If ``CSV_PATH`` does not exist on the worker filesystem.
+    """
     if not CSV_PATH.is_file():
         raise FileNotFoundError(
             f"CSV not found at {CSV_PATH}. Mount data/ or set PIPELINE_CSV_PATH."
@@ -55,6 +70,18 @@ def truncate_and_load_staging(**context) -> None:
 
 
 def transform_to_analytics(**context) -> None:
+    """Airflow task: apply ``schema.sql`` (idempotent DDL), then call stored procedure.
+
+    Đảm bảo schema + procedure tồn tại, sau đó ``CALL transform_staging_to_analytics()``
+    để đẩy dữ liệu từ staging lên các bảng dim và ``fact_event`` (upsert theo ``event_id``).
+
+    Args:
+        **context: Airflow context dict (unused).
+
+    Raises:
+        FileNotFoundError: If ``SCHEMA_SQL_PATH`` is missing.
+        Exception: Any DB error; transaction is rolled back before re-raise.
+    """
     conn = psycopg2.connect(PG_DSN)
     try:
         with conn.cursor() as cur:
@@ -87,19 +114,25 @@ default_args = {
     "retry_delay": timedelta(minutes=5),
 }
 
+# DAG: pipeline batch hằng ngày — bổ sung cho luồng Kafka real-time (consumer tự ghi fact).
 with DAG(
     dag_id="assessment_batch_pipeline",
     default_args=default_args,
-    description="Load CSV to staging then transform to analytics (daily)",
+    description=(
+        "Daily: CSV → staging → star schema (dims + fact). "
+        "Vietnamese note: DAG này dùng cho backfill/reconcile; streaming xử lý near-real-time."
+    ),
     schedule="@daily",
     start_date=pendulum.datetime(2024, 1, 1, tz="UTC"),
     catchup=False,
     tags=["assessment", "batch", "postgres"],
 ) as dag:
+    # Task 1: làm sạch staging và nạp toàn bộ file CSV.
     load_staging = PythonOperator(
         task_id="truncate_and_load_staging",
         python_callable=truncate_and_load_staging,
     )
+    # Task 2: chạy DDL an toàn + procedure transform.
     transform = PythonOperator(
         task_id="transform_to_analytics",
         python_callable=transform_to_analytics,
