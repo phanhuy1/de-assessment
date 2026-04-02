@@ -22,6 +22,44 @@ They are complementary: streaming gives freshness; the DAG gives deterministic f
 
 ---
 
+## Trade-offs
+
+**Batch DAG vs row-at-a-time consumer**
+
+- **DAG (truncate + `COPY` + stored procedure):** One clear cut of the dataset, simple to reason about for backfills and audits. Cost is **downtime of “what’s in staging”** during the run and **batch latency** (daily or on trigger only), not per-event latency.
+- **Streaming upsert:** Each event is applied as soon as the consumer processes it (subject to poll batching). You pay **continuous load** on Postgres and **consumer operational overhead**, but get **near-real-time** visibility and natural handling of trickle data.
+
+**Single worker: batched DB commits vs multi-worker: per-message commits**
+
+The consumer uses **two different commit strategies** (see `streaming/consumer.py`):
+
+| Mode | When | DB behavior | Trade-off |
+|------|------|-------------|-----------|
+| **Batched commits** | `CONSUMER_WORKERS=1` (default) | Commit Postgres and Kafka offsets every **`CONSUMER_COMMIT_EVERY`** messages (unless the buffer flushes sooner). | **Higher throughput** (fewer commits, fewer fsync-heavy round trips). If the process crashes **after** some DB writes but **before** offset commit, Kafka may **redeliver** those messages; **`fact_event` upserts stay idempotent** on `event_id`, so duplicates are safe. |
+| **Per-message DB transaction** | `CONSUMER_WORKERS` > 1 | After each successful upsert, **commit Postgres before the next message** (offset batching still uses `COMMIT_EVERY` for Kafka). | **Lower batch throughput** (more commits). **Safer under deadlock retries:** on deadlock you rollback **one row**, retry, and do not lose a large multi-row batch. Without per-message tx, a deadlock mid-batch would force rolling back **many** already-applied rows and complicate offset semantics. |
+
+So: **one worker favors batching for speed**; **multiple workers favor row-by-row DB commits** to pair with deadlock handling and clear retry boundaries.
+
+**Multiple consumer processes and deadlocks**
+
+With **`CONSUMER_WORKERS` > 1**, several processes insert into the same **dimension** tables (`ON CONFLICT DO NOTHING`, etc.) while updating **`fact_event`**. Postgres can **deadlock** when transactions acquire locks in different orders. This implementation mitigates that by:
+
+- **Consistent dimension touch order** inside one upsert (same sequence every time).
+- **Deadlock detection**, **rollback**, **exponential backoff**, and **retries** (`CONSUMER_DEADLOCK_RETRIES`, default 8).
+
+Trade-offs:
+
+| Aspect | Upside | Downside |
+|--------|--------|----------|
+| **More workers** | Higher **parallel** ingest if partitions allow it (Kafka assigns partitions across the group). | **More deadlocks** in steady state if dimensions are “cold” (many first-seen keys); retries add **latency jitter** and **CPU** on Postgres. |
+| **Workers vs partitions** | One partition is processed by at most one consumer in the group. | **Extra workers beyond partition count sit idle**—no throughput gain, only overhead. Prefer **`CONSUMER_WORKERS` ≤ topic partition count**. |
+| **Retries** | Most deadlocks clear after backoff. | Under heavy contention, **retries cap out**; tune dimensions (preload), **reduce workers**, or move hot path to a **stream processor / merge** pattern (see `design.md`). |
+| **Dimension cache warmup** (`CONSUMER_WARM_DIM_CACHE`) | Fewer dimension inserts in steady state → **fewer lock conflicts**. | After **TRUNCATE** or bulk dimension changes, **restart consumers** so caches match the database. |
+
+**Summary:** batch Airflow loads optimize for **full-file correctness and simplicity**; the Kafka path trades **operational tuning** (workers, commits, deadlocks) for **latency and continuous ingest**. For this demo, **one consumer worker** is the simplest; scale out only with **enough partitions** and acceptance of **deadlock/retry** behavior—or evolve toward the architecture in `design.md`.
+
+---
+
 ## Repository layout
 
 | Path | Purpose |
