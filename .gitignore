@@ -1,0 +1,21 @@
+# Python
+.venv/
+.python-version
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Env / secrets
+.env
+
+# Project paths you listed
+docker/
+plugins/
+temporary_files/
+
+# CSV data
+*.csv
+**/*.csv
+logs/*
+!logs/.gitkeep
+!logs/.gitignore

@@ -1,0 +1,4 @@
+# Track this folder in git but ignore runtime log files
+*
+!.gitignore
+!.gitkeep
